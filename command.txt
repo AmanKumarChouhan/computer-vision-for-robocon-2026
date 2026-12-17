@@ -1,0 +1,9 @@
+1)to activate the env which is outside the folder 
+    source ~/envs/ai_env/bin/activate
+2)to source the ros2 in any terminal 
+    source /opt/ros/humble/setup.bash
+3) to open the topic for cam 
+    ros2 topic echo /box_detections
+4) to open the topic for spear 
+    ros2 topic echo /spear_detection
+5)ros2 topic echo /tic_tac

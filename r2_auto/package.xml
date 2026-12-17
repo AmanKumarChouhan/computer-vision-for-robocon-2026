@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>r2_auto</name>
+  <version>0.0.1</version>
+  <description>R2 autonomous robot node</description>
+  <maintainer email="you@email.com">ghost</maintainer>
+  <license>MIT</license>
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

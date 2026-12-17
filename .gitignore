@@ -1,0 +1,38 @@
+# Byte-compiled / Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Large recorded videos & compressed archives (>100 MB GitHub limit)
+*.avi
+*.mp4
+*.zip
+
+# Large raw / intermediate image datasets (keep scripts, data.yaml, and docs/images/)
+r1dataset/raw_data/
+r1dataset/r1clean_images/
+r1dataset/split_images/
+r1dataset/yolo_dataset/train/
+r1dataset/yolo_dataset/val/
+r1dataset/yolo_dataset/test/
+boxdataset/image/
+boxdataset/zip/
+boxdataset/ultralytics_dataset/images/
+boxdataset/ultralytics_dataset/labels/
+newboxdetectiondataset/images/
+newboxdetectiondataset/labels/
+yolo_dataset/images/
+yolo_dataset/labels/
+ultralytics_upload/
+ultralytics_upload (1)/
+friends_annotation_parts/
+incoming_annotations/
+*.ndjson
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

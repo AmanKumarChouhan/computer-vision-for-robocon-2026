@@ -1,0 +1,9 @@
+path: /home/aman/Desktop/amanvideoround/r1dataset/yolo_dataset
+train: train/images
+val: val/images
+test: test/images
+nc: 3
+names:
+- fake
+- real
+- r1kfs

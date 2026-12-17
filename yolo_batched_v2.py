@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""
+BATCHED INFERENCE v2 — Multiprocessing Camera Workers + Centralized GPU Engine
+
+Architecture:
+  Camera workers (mp.Process + mp.RawArray): ONLY capture frames. No YOLO.
+  Main process: Loads 1x final2.pt + 1x withr1sym.pt.
+                Reads frames from shared memory.
+                Runs TRUE batched inference on all 3 cameras at once.
+  MJPEG stream: http://localhost:5001  (combined side-by-side)
+  ROS2 topic:   /box_detections → [left_type, front_type, right_type]
+
+GPU MEMORY: Exactly 2 models total (down from 6).
+"""
+
+import cv2
+import torch
+import numpy as np
+import multiprocessing as mp
+import ctypes
+import threading
+import time
+import os
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from ultralytics import YOLO
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Int32MultiArray
+
+torch.backends.cudnn.benchmark = True
+
+# ===============================================================
+# CONFIG
+# ===============================================================
+BASE           = os.path.dirname(os.path.abspath(__file__))
+SYM_MODEL_PATH = os.path.join(BASE, "withr1sym.pt")
+BOX_MODEL_PATH = os.path.join(BASE, "final2.pt")
+
+CAMERA_IDS    = [6, 2, 4]
+CAM_NAMES     = ["FRONT", "LEFT", "RIGHT"]
+
+CONF_LEVEL    = 0.70
+BOX_CONF      = 0.85
+MIN_IOU       = 0.30
+FRAME_W       = 640
+FRAME_H       = 480
+YOLO_EVERY_N  = 5
+SMOOTH_WINDOW = 3
+CAP_BACKEND   = cv2.CAP_V4L2
+
+# ===============================================================
+# TYPE ENCODING
+# ===============================================================
+TYPE_NONE = 0
+TYPE_R1   = 1
+TYPE_REAL = 2
+TYPE_FAKE = 3
+
+YOLO_CLASS_MAP = {
+    0: "Fake",
+    1: "Real",
+    2: "R1",
+}
+
+LABEL_COLOR = {
+    "Real": (0, 255, 0),
+    "Fake": (0, 0, 255),
+    "R1":   (255, 165, 0),
+}
+
+def class_index_to_label(cls_int: int) -> str:
+    return YOLO_CLASS_MAP.get(int(cls_int), "Unknown")
+
+def encode_type(label: str) -> int:
+    return {"Real": TYPE_REAL, "Fake": TYPE_FAKE, "R1": TYPE_R1}.get(label, TYPE_NONE)
+
+# ===============================================================
+# CLAHE  (used only for withr1sym.pt input)
+# ===============================================================
+_CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+def apply_clahe(frame: np.ndarray) -> np.ndarray:
+    gray       = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    clahe_gray = _CLAHE.apply(gray)
+    return cv2.merge([clahe_gray, clahe_gray, clahe_gray])
+
+# ===============================================================
+# IoU
+# ===============================================================
+def compute_iou(box1, box2):
+    x1 = max(box1[0], box2[0])
+    y1 = max(box1[1], box2[1])
+    x2 = min(box1[2], box2[2])
+    y2 = min(box1[3], box2[3])
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    if inter == 0:
+        return 0.0
+    a1 = (box1[2] - box1[0]) * (box1[3] - box1[1])
+    a2 = (box2[2] - box2[0]) * (box2[3] - box2[1])
+    union = a1 + a2 - inter
+    return inter / union if union > 0 else 0.0
+
+# ===============================================================
+# LABEL SMOOTHER
+# ===============================================================
+class LabelSmoother:
+    def __init__(self, window: int = SMOOTH_WINDOW):
+        self.window  = window
+        self.history = []
+        self.current = ""
+
+    def update(self, label: str):
+        if label:
+            self.history.append(label)
+            if len(self.history) > self.window:
+                self.history.pop(0)
+        if not self.history:
+            return self.current
+        top_label, top_count = Counter(self.history).most_common(1)[0]
+        if top_count >= 2:
+            self.current = top_label
+        return self.current
+
+    def get(self) -> str:
+        return self.current
+
+    def clear(self):
+        self.history.clear()
+        self.current = ""
+
+
+# ===============================================================
+# CAMERA WORKER (mp.Process)
+#
+# This worker does ONLY one thing: capture frames from USB camera
+# and write them into shared memory (mp.RawArray).
+#
+# It does NOT:
+#   - Load any YOLO model
+#   - Run CLAHE
+#   - Do any image processing
+#   - Publish ROS messages
+#
+# This keeps the worker extremely lightweight.
+# ===============================================================
+def cam_worker(cam_id, cam_name, shared_buf, buf_shape, stop_event):
+    """Pure I/O camera capture worker. Writes raw frames to shared memory."""
+
+    cap = cv2.VideoCapture(cam_id, CAP_BACKEND)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  FRAME_W)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+
+    if not cap.isOpened():
+        print(f"[{cam_name}] ❌ Cannot open /dev/video{cam_id}")
+        buf_np = np.frombuffer(shared_buf, dtype=np.uint8).reshape(buf_shape)
+        blank  = np.zeros(buf_shape, dtype=np.uint8)
+        cv2.putText(blank, f"CAM {cam_id} FAILED",
+                    (50, buf_shape[0] // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+        np.copyto(buf_np, blank)
+        return
+
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    print(f"[{cam_name}] /dev/video{cam_id} opened — {actual_w}x{actual_h}")
+
+    buf_np = np.frombuffer(shared_buf, dtype=np.uint8).reshape(buf_shape)
+
+    while not stop_event.is_set():
+        ret, frame = cap.read()
+        if not ret:
+            time.sleep(0.01)
+            continue
+        # Write raw frame directly to shared memory — zero copy for main process
+        np.copyto(buf_np, frame)
+
+    cap.release()
+    print(f"[{cam_name}] Worker stopped.")
+
+
+# ===============================================================
+# MJPEG HTTP SERVER
+# (Same style as newupdatedwithr1.py — simple combined stream)
+# ===============================================================
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+def make_stream_handler(display_views: list, stop_event: mp.Event):
+    """
+    Serves a combined side-by-side MJPEG stream at http://localhost:5001
+    Display views are the HUD-annotated frames updated by the inference thread.
+    """
+    class StreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-type",
+                             "multipart/x-mixed-replace; boundary=frame")
+            self.end_headers()
+            try:
+                while not stop_event.is_set():
+                    frames = []
+                    for v in display_views:
+                        f = v.copy()
+                        if f.shape == (FRAME_H, FRAME_W, 3):
+                            frames.append(f)
+                        else:
+                            frames.append(
+                                np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8))
+
+                    combined = cv2.hconcat(frames)
+                    ok, jpeg = cv2.imencode(
+                        ".jpg", combined,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                    if not ok:
+                        time.sleep(0.033)
+                        continue
+
+                    data = jpeg.tobytes()
+                    self.wfile.write(b"--frame\r\n")
+                    self.send_header("Content-type",   "image/jpeg")
+                    self.send_header("Content-length", len(data))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.write(b"\r\n")
+                    time.sleep(0.033)
+            except Exception:
+                pass
+
+    return StreamHandler
+
+
+# ===============================================================
+# ROS2 PUBLISHER
+# ===============================================================
+class MultiCamPublisher(Node):
+    def __init__(self, ros_state):
+        super().__init__("multi_cam_publisher")
+        self.ros_state = ros_state
+        self.pub = self.create_publisher(Int32MultiArray, "/box_detections", 10)
+        self.create_timer(1.0 / 30.0, self._publish)
+
+        self.get_logger().info("MultiCamPublisher ready.")
+        self.get_logger().info("  Topic  : /box_detections")
+        self.get_logger().info("  Layout : [left_type, front_type, right_type]")
+        self.get_logger().info("  Encode : 0=None  1=R1  2=Real  3=Fake")
+        self.get_logger().info("  Feed   : http://localhost:5001")
+
+    def _publish(self):
+        # 0=FRONT, 1=LEFT, 2=RIGHT
+        left_type  = self.ros_state[1]
+        front_type = self.ros_state[0]
+        right_type = self.ros_state[2]
+
+        msg      = Int32MultiArray()
+        msg.data = [left_type, front_type, right_type]
+        self.pub.publish(msg)
+
+        def name(t):
+            return {0:"None", 1:"R1", 2:"Real", 3:"Fake"}.get(t, "?")
+
+        self.get_logger().info(
+            f"[{left_type},{front_type},{right_type}]  "
+            f"LEFT={name(left_type)}  "
+            f"FRONT={name(front_type)}  "
+            f"RIGHT={name(right_type)}"
+        )
+
+
+# ===============================================================
+# INFERENCE THREAD (runs in main process, owns the GPU)
+#
+# Loads EXACTLY:
+#   1 x final2.pt
+#   1 x withr1sym.pt
+#
+# Reads raw frames from shared memory (written by camera workers).
+# Runs TRUE BATCHED inference:
+#   box_model.predict([frame0, frame1, frame2])  ← one call, 3 images
+#   sym_model.predict([frames_with_boxes_only])   ← one call, dynamic batch
+#
+# This maximizes GPU core utilization on the Jetson's single GPU.
+# ===============================================================
+class InferenceThread(threading.Thread):
+    def __init__(self, raw_views, display_views, ros_state, stop_event):
+        super().__init__(daemon=True)
+        self.raw_views     = raw_views      # shared memory frame buffers (raw camera output)
+        self.display_views = display_views  # HUD-annotated display buffers
+        self.ros_state     = ros_state      # [TYPE_NONE, TYPE_NONE, TYPE_NONE]
+        self.stop_event    = stop_event
+
+        self.smoothers = [LabelSmoother() for _ in range(len(CAMERA_IDS))]
+        self.huds      = [{"box": None, "sym": None, "label": None,
+                           "iou": 0.0, "area": 0} for _ in range(len(CAMERA_IDS))]
+        self.total_frames = 0
+
+    def run(self):
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        print(f"[INFERENCE] Loading models on {device}...")
+
+        try:
+            box_model = YOLO(BOX_MODEL_PATH).to(device)
+            sym_model = YOLO(SYM_MODEL_PATH).to(device)
+            sym_model.model.names = {0: "Fake", 1: "Real", 2: "R1"}
+
+            # Warm up with a batch of 3 so CUDA kernels are compiled
+            dummy_batch = [np.zeros((FRAME_H, FRAME_W, 3), dtype=np.uint8)] * 3
+            box_model.predict(dummy_batch, conf=BOX_CONF, verbose=False)
+            sym_model.predict(dummy_batch, conf=CONF_LEVEL, verbose=False)
+            print(f"[INFERENCE] Models ready. Total in VRAM: 2. Device: {device}")
+        except Exception as e:
+            print(f"[INFERENCE] FATAL model load error: {e}")
+            return
+
+        while not self.stop_event.is_set():
+            loop_start = time.perf_counter()
+            self.total_frames += 1
+            run_yolo = (self.total_frames % YOLO_EVERY_N == 0)
+
+            # 1. READ FRAMES FROM SHARED MEMORY
+            acq_start = time.perf_counter()
+            frames = [v.copy() for v in self.raw_views]
+            acq_time = time.perf_counter() - acq_start
+
+            box_time = 0.0
+            sym_time = 0.0
+
+            if run_yolo:
+                # ===================================================
+                # 2. FINAL2.PT — TRUE BATCH INFERENCE (all 3 cameras)
+                # ===================================================
+                box_start = time.perf_counter()
+                box_results = box_model.predict(frames, conf=BOX_CONF, verbose=False)
+                box_time = time.perf_counter() - box_start
+
+                # Build dynamic classification batch
+                valid_cam_indices    = []
+                classification_frames = []
+                largest_boxes        = []
+                largest_areas        = []
+
+                for i, res in enumerate(box_results):
+                    largest_area = 0
+                    largest_xyxy = None
+
+                    if len(res.boxes) > 0:
+                        for b in res.boxes:
+                            xyxy = b.xyxy[0].tolist()
+                            area = (xyxy[2] - xyxy[0]) * (xyxy[3] - xyxy[1])
+                            if area > largest_area:
+                                largest_area = area
+                                largest_xyxy = xyxy
+
+                    if largest_xyxy is not None:
+                        valid_cam_indices.append(i)
+                        largest_boxes.append(largest_xyxy)
+                        largest_areas.append(largest_area)
+                        classification_frames.append(apply_clahe(frames[i]))
+                    else:
+                        # No box — clear this camera
+                        self.smoothers[i].clear()
+                        self.huds[i] = {"box": None, "sym": None, "label": None,
+                                        "iou": 0.0, "area": 0}
+                        self.ros_state[i] = TYPE_NONE
+
+                # ===================================================
+                # 3. WITHR1SYM.PT — DYNAMIC BATCH INFERENCE
+                #    Only cameras with a valid box are included
+                # ===================================================
+                if len(classification_frames) > 0:
+                    sym_start = time.perf_counter()
+                    sym_results = sym_model.predict(
+                        classification_frames, conf=CONF_LEVEL, verbose=False)
+                    sym_time = time.perf_counter() - sym_start
+
+                    for batch_idx, res in enumerate(sym_results):
+                        cam_idx = valid_cam_indices[batch_idx]
+                        l_box   = largest_boxes[batch_idx]
+                        l_area  = largest_areas[batch_idx]
+
+                        best_iou      = 0.0
+                        best_label    = None
+                        best_sym_xyxy = None
+
+                        if len(res.boxes) > 0:
+                            for s in res.boxes:
+                                s_xyxy  = s.xyxy[0].tolist()
+                                s_cls   = int(s.cls[0])
+                                s_label = class_index_to_label(s_cls)
+                                iou     = compute_iou(l_box, s_xyxy)
+                                if iou > best_iou:
+                                    best_iou      = iou
+                                    best_label    = s_label
+                                    best_sym_xyxy = s_xyxy
+
+                        if best_iou < MIN_IOU:
+                            best_label    = None
+                            best_sym_xyxy = None
+
+                        if best_label is not None:
+                            self.smoothers[cam_idx].update(best_label)
+                        else:
+                            self.smoothers[cam_idx].clear()
+
+                        stable_label = self.smoothers[cam_idx].get()
+
+                        self.huds[cam_idx] = {
+                            "box":   l_box,
+                            "sym":   best_sym_xyxy,
+                            "label": stable_label,
+                            "iou":   best_iou,
+                            "area":  l_area,
+                        }
+                        self.ros_state[cam_idx] = encode_type(stable_label)
+
+            # ===================================================
+            # 4. DRAW HUD ON DISPLAY BUFFERS
+            # ===================================================
+            for i in range(len(CAMERA_IDS)):
+                self._draw_hud(i, frames[i])
+
+            loop_time = time.perf_counter() - loop_start
+            fps = 1.0 / loop_time if loop_time > 0 else 0.0
+
+            if run_yolo:
+                n_cls = len(classification_frames) if run_yolo else 0
+                print(
+                    f"[TIMING] Acq: {acq_time*1000:.1f}ms | "
+                    f"final2 batch(3): {box_time*1000:.1f}ms | "
+                    f"withr1sym batch({n_cls}): {sym_time*1000:.1f}ms | "
+                    f"Loop: {loop_time*1000:.1f}ms | FPS: {fps:.1f}"
+                )
+
+            time.sleep(0.001)
+
+    def _draw_hud(self, i, frame):
+        frame_draw = frame.copy()
+        hud = self.huds[i]
+
+        # Draw largest final2 box (yellow)
+        if hud["box"] is not None:
+            bx1, by1, bx2, by2 = map(int, hud["box"])
+            cv2.rectangle(frame_draw, (bx1, by1), (bx2, by2), (0, 255, 255), 2)
+
+        # Draw matched symbol box (colored by label)
+        if hud["sym"] is not None and hud["label"]:
+            sx1, sy1, sx2, sy2 = map(int, hud["sym"])
+            color = LABEL_COLOR.get(hud["label"], (0, 255, 0))
+            cv2.rectangle(frame_draw, (sx1, sy1), (sx2, sy2), color, 3)
+
+        display_label = hud["label"] if hud["label"] else "None"
+
+        # HUD text overlays
+        hud_lines = [
+            f"CAM: {CAM_NAMES[i]}",
+            f"AREA: {hud['area']:.0f}",
+            f"IOU: {hud['iou']:.2f}",
+            f"CLASS: {display_label}",
+        ]
+
+        y_offset = 30
+        for line in hud_lines:
+            cv2.putText(frame_draw, line, (10, y_offset),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            y_offset += 25
+
+        # Write to display buffer (read by MJPEG server)
+        np.copyto(self.display_views[i], frame_draw)
+
+
+# ===============================================================
+# MAIN
+# ===============================================================
+def main():
+    n_cams    = len(CAMERA_IDS)
+    buf_shape = (FRAME_H, FRAME_W, 3)
+    buf_size  = FRAME_H * FRAME_W * 3
+
+    # --- Shared memory for RAW camera frames (written by workers) ---
+    raw_bufs = []
+    for _ in range(n_cams):
+        buf = mp.RawArray(ctypes.c_uint8, buf_size)
+        np.frombuffer(buf, dtype=np.uint8)[:] = 0
+        raw_bufs.append(buf)
+
+    # --- Shared memory for DISPLAY frames (written by inference thread) ---
+    disp_bufs = []
+    for _ in range(n_cams):
+        buf = mp.RawArray(ctypes.c_uint8, buf_size)
+        np.frombuffer(buf, dtype=np.uint8)[:] = 0
+        disp_bufs.append(buf)
+
+    stop_event = mp.Event()
+
+    # --- Start camera worker processes ---
+    processes = []
+    for i in range(n_cams):
+        p = mp.Process(
+            target=cam_worker,
+            args=(CAMERA_IDS[i], CAM_NAMES[i], raw_bufs[i],
+                  buf_shape, stop_event),
+            daemon=True,
+        )
+        p.start()
+        processes.append(p)
+        print(f"[MAIN] Started {CAM_NAMES[i]} worker (/dev/video{CAMERA_IDS[i]})")
+
+    # --- NumPy views into shared memory ---
+    raw_views = [
+        np.frombuffer(raw_bufs[i], dtype=np.uint8).reshape(buf_shape)
+        for i in range(n_cams)
+    ]
+    disp_views = [
+        np.frombuffer(disp_bufs[i], dtype=np.uint8).reshape(buf_shape)
+        for i in range(n_cams)
+    ]
+
+    # --- ROS state array (updated by inference thread, read by publisher) ---
+    ros_state = [TYPE_NONE] * n_cams
+
+    # --- Start inference thread (owns the GPU) ---
+    inference = InferenceThread(raw_views, disp_views, ros_state, stop_event)
+    inference.start()
+
+    # --- Start MJPEG server ---
+    handler       = make_stream_handler(disp_views, stop_event)
+    server        = ThreadingHTTPServer(("0.0.0.0", 5001), handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    print("\n=======================================================")
+    print(" BATCHED INFERENCE v2 — Jetson Orin Nano")
+    print(f" Cameras  : /dev/video{CAMERA_IDS[0]}  "
+          f"/dev/video{CAMERA_IDS[1]}  "
+          f"/dev/video{CAMERA_IDS[2]}")
+    print(f" Models   : 1x final2.pt + 1x withr1sym.pt = 2 total")
+    print(f" Batch    : final2(bs=3) → withr1sym(bs=dynamic)")
+    print(f" YOLO     : every {YOLO_EVERY_N} frames")
+    print(f" Smoother : window={SMOOTH_WINDOW} (majority vote)")
+    print(" Classes  : class0=Fake(3)  class1=Real(2)  r1kfs=R1(1)")
+    print(" FEED     : http://localhost:5001")
+    print(" TOPIC    : /box_detections → [left, front, right]")
+    print("            0=None  1=R1  2=Real  3=Fake")
+    print(" Ctrl+C   : quit")
+    print("=======================================================")
+    print()
+    print(" Publisher examples:")
+    print("   [0, 2, 0] → front=Real,  left=None,  right=None")
+    print("   [3, 2, 1] → left=Fake,   front=Real, right=R1")
+    print("   [1, 0, 3] → left=R1,     front=None, right=Fake")
+    print("   [0, 0, 0] → nothing detected on any camera")
+    print("=======================================================\n")
+
+    # --- Start ROS2 publisher in main thread ---
+    rclpy.init()
+    node = MultiCamPublisher(ros_state)
+
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("\n[MAIN] Shutting down...")
+        stop_event.set()
+        server.shutdown()
+        for p in processes:
+            p.join(timeout=3)
+        node.destroy_node()
+        rclpy.shutdown()
+        print("[MAIN] Done.")
+
+
+if __name__ == "__main__":
+    mp.set_start_method("spawn", force=True)
+    main()

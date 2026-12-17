@@ -1,0 +1,30 @@
+{
+  "session": "session_20260510_083353",
+  "start_time": "2026-05-10T08:33:53.390890",
+  "end_time": "2026-05-10T08:37:16.863877",
+  "duration_seconds": 203.47,
+  "resolution": {
+    "width": 640,
+    "height": 480
+  },
+  "target_fps": 20.0,
+  "cameras": {
+    "FRONT": {
+      "index": 0,
+      "file": "front.avi",
+      "frames_recorded": 5978
+    },
+    "LEFT": {
+      "index": 2,
+      "file": "left.avi",
+      "frames_recorded": 5993
+    },
+    "RIGHT": {
+      "index": 4,
+      "file": "right.avi",
+      "frames_recorded": 5934
+    }
+  },
+  "platform": "linux",
+  "backend": "CAP_V4L2"
+}
